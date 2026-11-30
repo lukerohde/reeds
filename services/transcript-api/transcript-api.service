@@ -1,0 +1,24 @@
+[Unit]
+Description=YouTube transcript API for reeds (Tailscale Funnel)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lrohde
+Group=lrohde
+WorkingDirectory=/home/lrohde/transcript-api
+ExecStart=/home/lrohde/transcript-api/.venv/bin/python3 /home/lrohde/transcript-api/server.py
+Environment=PORT=8787
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/lrohde/transcript-api
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

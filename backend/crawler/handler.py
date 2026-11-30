@@ -16,6 +16,7 @@ from sources import BlogSource, YouTubeSource
 
 _cfg          = yaml.safe_load((Path(__file__).parent / 'config.yaml').read_text())
 CONTENT_LIMIT = _cfg['settings']['content_limit']
+MAX_CONTENT_RETRIES = _cfg['settings'].get('max_content_retries', 10)
 
 TABLE_NAME = os.environ['DYNAMODB_TABLE']
 
@@ -79,19 +80,26 @@ def _retry_content(source, item):
 
 def crawl(sources):
     """Discover items from every source, store the new ones, and retry content
-    for unserved items that still lack it. The loop is identical for all sources."""
-    added = 0
+    for unserved items that still lack it. The loop is identical for all sources.
+
+    Retries are capped: a backlog of content-less items (e.g. a week of videos
+    whose transcripts were unavailable) must not turn one crawl into hundreds of
+    upstream requests — it drains a few per run instead.
+    """
+    added   = 0
+    retried = 0
     for source in sources:
         for item in source.discover():
             existing = table.get_item(Key={'url': item['url']}).get('Item')
             if existing:
-                if _needs_content_retry(existing) and _retry_content(source, item):
+                if retried < MAX_CONTENT_RETRIES and _needs_content_retry(existing) and _retry_content(source, item):
+                    retried += 1
                     print(f"  [retry]   {item['author']}: {item['title']}")
                 continue
             _store_new(source, item)
             print(f"  [fetched] {item['author']}: {item['title']} ({item['word_count']} words)")
             added += 1
-    return {'added': added}
+    return {'added': added, 'retried': retried}
 
 
 def handler(event, context):

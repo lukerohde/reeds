@@ -101,13 +101,49 @@ def get_recent_videos(youtube, channel_id, since, max_videos):
     return videos
 
 
+TRANSCRIPT_ENDPOINT = os.environ.get('TRANSCRIPT_ENDPOINT', '').rstrip('/')
+TRANSCRIPT_TOKEN    = os.environ.get('TRANSCRIPT_TOKEN', '')
+
+
+def fetch_transcript_remote(video_id):
+    """Fetch captions from the home transcript service (see TRANSCRIPT_ENDPOINT).
+
+    YouTube blocks caption requests from cloud IPs, so the Lambda cannot reach the
+    timedtext endpoint at all. The service on Luke's Pi egresses from a residential
+    IP, caches every transcript and paces its upstream calls.
+
+    Returns the text (possibly ''), or None when the service is not configured or
+    could not answer — the caller then falls back to fetching directly.
+    """
+    if not (TRANSCRIPT_ENDPOINT and TRANSCRIPT_TOKEN):
+        return None
+    try:
+        r = requests.get(f'{TRANSCRIPT_ENDPOINT}/transcript/{video_id}',
+                         headers={'Authorization': f'Bearer {TRANSCRIPT_TOKEN}'},
+                         timeout=90)
+    except requests.RequestException as e:
+        print(f'  [transcript] service unreachable for {video_id}: {type(e).__name__}')
+        return None
+    if r.status_code == 200:
+        return r.json().get('text') or ''
+    if r.status_code == 404:
+        return ''          # genuinely no captions — a direct retry would also fail
+    print(f'  [transcript] service returned {r.status_code} for {video_id}')
+    return None
+
+
 def get_transcript(video_id):
     """Fetch captions; return joined text or '' if unavailable.
 
-    Tries fetch() first (fastest path). Falls back to list() if that returns
-    empty — handles videos where the default language lookup fails but captions
-    exist under an explicit language code. Logs errors so failures are diagnosable.
+    Tries the home transcript service first (the only path that works from Lambda).
+    Otherwise falls back to YouTube directly — fetch() first, then list() for videos
+    where the default language lookup fails but captions exist under an explicit
+    language code. Logs errors so failures are diagnosable.
     """
+    remote = fetch_transcript_remote(video_id)
+    if remote is not None:
+        return remote
+
     try:
         snippets = YouTubeTranscriptApi().fetch(video_id)
         text = ' '.join(s.text for s in snippets)

@@ -71,6 +71,7 @@ settings:
   words_per_minute: 200         # used to calculate read-time label
   youtube_lookback_days: 7      # how far back to fetch videos per run
   max_videos_per_channel: 3     # max new videos per channel per crawl
+  max_content_retries: 10       # max content-less items re-fetched per crawl (protects the transcript service)
   summarise_long_threshold: 500 # word count at/above which TLDR approach is used
   summary_max_attempts: 5       # total attempts before an item is retired (never served blank)
   summary_retry_pool: 6         # max previously-failed items retried per digest run

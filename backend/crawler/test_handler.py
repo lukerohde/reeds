@@ -49,7 +49,7 @@ class TestCrawlStore:
         src = FakeSource([_item()], content='hello world here')
         with patch.object(h, 'table', table):
             result = crawl([src])
-        assert result == {'added': 1}
+        assert result == {'added': 1, 'retried': 0}
         item = table.put_item.call_args[1]['Item']
         assert item['content']     == 'hello world here'
         assert item['word_count']  == 3
@@ -87,7 +87,7 @@ class TestCrawlExisting:
         src = FakeSource([_item()])
         with patch.object(h, 'table', table):
             result = crawl([src])
-        assert result == {'added': 0}
+        assert result == {'added': 0, 'retried': 0}
         table.put_item.assert_not_called()
         table.update_item.assert_not_called()
         assert src.fetched == []                 # no content re-fetch
@@ -98,7 +98,7 @@ class TestCrawlExisting:
         src = FakeSource([_item()], content='now we have text')
         with patch.object(h, 'table', table):
             result = crawl([src])
-        assert result == {'added': 0}            # not a new item
+        assert result == {'added': 0, 'retried': 1}   # not a new item
         table.update_item.assert_called_once()
         vals = table.update_item.call_args[1]['ExpressionAttributeValues']
         assert vals[':c']  == 'now we have text'
@@ -185,3 +185,17 @@ class TestBuildSources:
         with patch.dict(os.environ, {'YOUTUBE_API_KEY': 'real-key'}):
             sources = build_sources(cfg)
         assert [s.name for s in sources] == ['blog']
+
+
+class TestRetryCap:
+    """A content-less backlog drains a few items per crawl, not all at once."""
+
+    def test_retries_are_capped_per_crawl(self):
+        table = MagicMock()
+        table.get_item.return_value = {'Item': {'url': 'x', 'served_date': '', 'content': ''}}
+        items = [_item(url=f'https://example.com/{i}') for i in range(25)]
+        src = FakeSource(items, content='text')
+        with patch.object(h, 'table', table), patch.object(h, 'MAX_CONTENT_RETRIES', 10), patch('builtins.print'):
+            result = crawl([src])
+        assert result == {'added': 0, 'retried': 10}
+        assert len(src.fetched) == 10

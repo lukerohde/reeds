@@ -251,3 +251,68 @@ class TestYouTubeSource:
         with patch('sources.get_transcript', return_value='the transcript') as gt:
             assert src.fetch_content({'video_id': 'v1'}) == 'the transcript'
         gt.assert_called_once_with('v1')
+
+
+# ── Home transcript service ───────────────────────────────────────────────────
+
+import sources as _s
+
+
+class TestRemoteTranscript:
+    """fetch_transcript_remote is the only caption path that works from Lambda."""
+
+    def _resp(self, status, payload=None):
+        r = MagicMock()
+        r.status_code = status
+        r.json.return_value = payload or {}
+        return r
+
+    def test_disabled_without_config(self):
+        with patch.object(_s, 'TRANSCRIPT_ENDPOINT', ''), patch.object(_s, 'TRANSCRIPT_TOKEN', ''):
+            assert _s.fetch_transcript_remote('abc123def45') is None
+
+    def test_returns_text_on_200(self):
+        with patch.object(_s, 'TRANSCRIPT_ENDPOINT', 'https://pi.example'), \
+             patch.object(_s, 'TRANSCRIPT_TOKEN', 't'), \
+             patch('sources.requests') as mock_requests:
+            mock_requests.get.return_value = self._resp(200, {'text': 'hello there'})
+            assert _s.fetch_transcript_remote('abc123def45') == 'hello there'
+        kwargs = mock_requests.get.call_args[1]
+        assert mock_requests.get.call_args[0][0].endswith('/transcript/abc123def45')
+        assert kwargs['headers']['Authorization'] == 'Bearer t'
+
+    def test_404_means_no_captions_and_no_fallback(self):
+        with patch.object(_s, 'TRANSCRIPT_ENDPOINT', 'https://pi.example'), \
+             patch.object(_s, 'TRANSCRIPT_TOKEN', 't'), \
+             patch('sources.requests') as mock_requests:
+            mock_requests.get.return_value = self._resp(404)
+            assert _s.fetch_transcript_remote('abc123def45') == ''
+
+    def test_503_falls_back_to_direct_fetch(self):
+        with patch.object(_s, 'TRANSCRIPT_ENDPOINT', 'https://pi.example'), \
+             patch.object(_s, 'TRANSCRIPT_TOKEN', 't'), \
+             patch('sources.requests') as mock_requests:
+            mock_requests.get.return_value = self._resp(503)
+            assert _s.fetch_transcript_remote('abc123def45') is None
+
+    def test_network_error_falls_back(self):
+        import requests as _requests
+        with patch.object(_s, 'TRANSCRIPT_ENDPOINT', 'https://pi.example'), \
+             patch.object(_s, 'TRANSCRIPT_TOKEN', 't'), \
+             patch('sources.requests') as mock_requests:
+            mock_requests.RequestException = _requests.RequestException
+            mock_requests.get.side_effect = _requests.RequestException('boom')
+            assert _s.fetch_transcript_remote('abc123def45') is None
+
+    def test_get_transcript_uses_service_before_youtube(self):
+        with patch.object(_s, 'fetch_transcript_remote', return_value='remote text'), \
+             patch.object(_s, 'YouTubeTranscriptApi') as mock_api:
+            assert _s.get_transcript('abc123def45') == 'remote text'
+        mock_api.assert_not_called()
+
+    def test_get_transcript_falls_back_when_service_unavailable(self):
+        snip = MagicMock(text='direct text')
+        with patch.object(_s, 'fetch_transcript_remote', return_value=None), \
+             patch.object(_s, 'YouTubeTranscriptApi') as mock_api:
+            mock_api.return_value.fetch.return_value = [snip]
+            assert _s.get_transcript('abc123def45') == 'direct text'

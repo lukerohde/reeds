@@ -159,11 +159,15 @@ crawler = aws.lambda_.Function(
     handler="handler.handler",
     role=lambda_role.arn,
     code=crawler_zip,
-    timeout=300,
+    timeout=600,       # transcript fetches are paced by the home service
     memory_size=256,   # observed 115/128 MB — leaves no headroom for a big feed
     environment=aws.lambda_.FunctionEnvironmentArgs(variables={
         "DYNAMODB_TABLE":  table.name,
         "YOUTUBE_API_KEY": os.environ.get("YOUTUBE_API_KEY", ""),
+        # Home transcript service (Pi + Tailscale Funnel). Empty = disabled, and
+        # the crawler falls back to fetching YouTube directly.
+        "TRANSCRIPT_ENDPOINT": os.environ.get("TRANSCRIPT_ENDPOINT", ""),
+        "TRANSCRIPT_TOKEN":    os.environ.get("TRANSCRIPT_TOKEN", ""),
     }),
 )
 
