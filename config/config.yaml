@@ -72,6 +72,13 @@ settings:
   youtube_lookback_days: 7      # how far back to fetch videos per run
   max_videos_per_channel: 3     # max new videos per channel per crawl
   summarise_long_threshold: 500 # word count at/above which TLDR approach is used
+  summary_max_attempts: 5       # total attempts before an item is retired (never served blank)
+  summary_retry_pool: 6         # max previously-failed items retried per digest run
+  summary_retry_days: [1, 3, 7, 14]  # spacing between retries — 5 attempts over ~2 weeks
+  gemini_attempts: 2            # attempts per video per run (429 / timeout / broken JSON only)
+  gemini_backoff_seconds: 30    # first retry delay; doubles each attempt
+  gemini_min_video_tokens: 2000 # reject Gemini replies that never ingested the video (hallucination guard)
+  min_seconds_for_gemini: 120   # don't start a video call with less Lambda time left than this
 
 prompts:
   relevance_check: |

@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import hashlib
 from html import escape as html_escape
 import yaml
@@ -8,7 +9,7 @@ import boto3
 import requests
 import anthropic
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from boto3.dynamodb.conditions import Attr
 
@@ -20,6 +21,19 @@ MAX_PER_AUTHOR           = _cfg['settings'].get('max_per_author', 0)
 DIGEST_SIZE              = _cfg['settings']['digest_size']
 WORDS_PER_MINUTE         = _cfg['settings']['words_per_minute']
 SUMMARISE_LONG_THRESHOLD = _cfg['settings'].get('summarise_long_threshold', 500)
+
+# Summary integrity: an item is never served without a summary. Items that fail
+# to summarise stay unserved and are retried on later runs, up to a limit.
+SUMMARY_MAX_ATTEMPTS     = _cfg['settings'].get('summary_max_attempts', 5)
+SUMMARY_RETRY_POOL       = _cfg['settings'].get('summary_retry_pool', 6)
+SUMMARY_RETRY_DAYS       = _cfg['settings'].get('summary_retry_days', [1, 3, 7, 14])
+GEMINI_ATTEMPTS          = _cfg['settings'].get('gemini_attempts', 3)
+GEMINI_BACKOFF_SECONDS   = _cfg['settings'].get('gemini_backoff_seconds', 20)
+# Gemini reports how many tokens of the video it actually ingested. A reply that
+# never looked at the video (only the prompt text) cannot be trusted as a summary.
+GEMINI_MIN_VIDEO_TOKENS  = _cfg['settings'].get('gemini_min_video_tokens', 2000)
+# Don't start a slow video call we cannot finish inside the Lambda's time budget.
+MIN_SECONDS_FOR_GEMINI   = _cfg['settings'].get('min_seconds_for_gemini', 120)
 
 RELEVANCE_CHECK       = _cfg['prompts']['relevance_check']
 SUMMARISE_SHORT       = _cfg['prompts'].get('summarise_short', '')
@@ -47,6 +61,15 @@ cf       = boto3.client('cloudfront')
 ai       = anthropic.Anthropic(api_key=os.environ.get('ANTHROPIC_API_KEY', ''))
 
 TEMPLATE = (Path(__file__).parent / 'template.html').read_text()
+
+# Standard "share" glyph (box + arrow out the top) — recognisable without a label.
+SHARE_ICON = (
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" '
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/>'
+    '<polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/>'
+    '</svg>'
+)
 
 
 # ── Candidate selection ───────────────────────────────────────────────────────
@@ -82,7 +105,8 @@ def build_curation_pool(eligible, pool_size=None, max_per_author=None):
     _pool = CURATION_POOL  if pool_size is None else pool_size
     _cap  = MAX_PER_AUTHOR if max_per_author is None else max_per_author
 
-    relevant = [i for i in eligible if i.get('status') == 'relevant']
+    relevant = [i for i in eligible
+                if i.get('status') == 'relevant' and not _summary_missing(i)]
     relevant.sort(key=lambda x: (int(x.get('relevance_score', 3)),
                                  x.get('published_date', '')),
                   reverse=True)
@@ -136,7 +160,7 @@ def make_youtube_summary(title, author, content):
 
     Uses the shared youtube_summarise prompt — same instructions as Gemini, just
     fed a text transcript instead of a video URL. Falls back to plain summary if
-    the prompt is not configured or JSON parsing fails.
+    the prompt is not configured.
     """
     if not YOUTUBE_SUMMARISE:
         return make_summary(title, author, content), ''
@@ -147,80 +171,293 @@ def make_youtube_summary(title, author, content):
             title=title, author=author, text=content,
         )}],
     )
-    text = re.sub(r'^```(?:json)?\s*|\s*```$', '', msg.content[0].text.strip())
+    summary, detail = parse_summary_payload(msg.content[0].text)
+    if not summary:
+        print(f"  [claude] unusable summary payload for {title}")
+    return summary, detail
+
+
+# ── Gemini video summarisation ────────────────────────────────────────────────
+
+class RetryableGeminiError(Exception):
+    """A Gemini failure worth retrying within the run: rate limit, server error,
+    read timeout, or a reply we could not parse at all."""
+
+
+class PermanentGeminiError(Exception):
+    """Gemini will never produce a summary for this item: the video is gone,
+    private, age-restricted, or the model answered without ingesting it. One
+    attempt, then the item is retired — retrying only burns quota."""
+
+
+# A 429 means the quota is exhausted for now; every further call this run would
+# fail the same way. Set once, then the run stops calling Gemini.
+_gemini_blocked = False
+
+
+def reset_run_state():
+    """Clear per-invocation state (Lambda reuses the module between runs)."""
+    global _gemini_blocked
+    _gemini_blocked = False
+
+
+def gemini_available():
+    return not _gemini_blocked
+
+
+_FENCE_RE = re.compile(r'^```(?:json)?\s*|\s*```$')
+
+
+def parse_summary_payload(text):
+    """Parse the shared {summary, detail} JSON payload, tolerantly.
+
+    Gemini routinely wraps the JSON in ```json fences, and on dense videos the
+    reply can hit the output budget mid-object ("Unterminated string …"). Both
+    used to discard an otherwise good summary, so strip fences and then salvage
+    the `summary` field (which the prompt asks for first) from truncated JSON.
+
+    Returns (summary, detail); ('', '') when nothing usable is present.
+    """
+    cleaned = _FENCE_RE.sub('', (text or '').strip())
     try:
-        data    = json.loads(text)
-        summary = data.get('summary') or ''
-        detail  = data.get('detail') or ''
+        data = json.loads(cleaned)
+        detail = data.get('detail') or ''
         if isinstance(detail, str) and detail.strip().lower() in ('null', 'none'):
             detail = ''
-        return summary, detail
-    except Exception as e:
-        print(f"  [claude] JSON parse failed for {title}: {e}")
-        return msg.content[0].text, ''
+        return (data.get('summary') or '').strip(), detail
+    except Exception:
+        pass
+
+    def field(name):
+        m = re.search(rf'"{name}"\s*:\s*"((?:[^"\\]|\\.)*)"', cleaned, re.S)
+        if not m:
+            return ''
+        try:
+            return json.loads(f'"{m.group(1)}"')
+        except Exception:
+            return m.group(1)
+
+    summary = (field('summary') or '').strip()
+    detail  = (field('detail') or '').strip()
+    if detail.lower() in ('null', 'none'):
+        detail = ''
+    if summary:
+        print('  [summary] recovered summary from incomplete JSON')
+    return summary, detail
 
 
-def gemini_summarise_video(url):
-    """Summarise a YouTube video directly from its URL via Gemini.
-
-    Used when no transcript could be fetched (captions disabled, age-restricted,
-    or the IP block on cloud hosts). Returns (summary, detail) tuple; both are
-    empty strings if Gemini is not configured or fails. detail is non-empty only
-    for information-dense videos where a full write-up adds value.
-    """
-    if not GEMINI_API_KEY or not YOUTUBE_SUMMARISE:
-        return '', ''
+def _gemini_request(url, title='', author=''):
+    """One Gemini call. Raises RetryableGeminiError for transient/parse failures;
+    returns ('', '') when Gemini answered without ingesting the video."""
+    body = {
+        'contents': [{'parts': [
+            {'fileData': {'fileUri': url}},
+            {'text': YOUTUBE_SUMMARISE.format(title=title, author=author, text='')},
+        ]}],
+        'generationConfig': {
+            'thinkingConfig':    {'thinkingBudget': 0},
+            'responseMimeType':  'application/json',
+            'maxOutputTokens':   8192,
+        },
+    }
     try:
-        body = {
-            'contents': [{'parts': [
-                {'fileData': {'fileUri': url}},
-                {'text': YOUTUBE_SUMMARISE.format(title='', author='', text='')},
-            ]}],
-            'generationConfig': {'thinkingConfig': {'thinkingBudget': 0}},
-        }
         r = requests.post(
             GEMINI_ENDPOINT, json=body,
             headers={'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY},
             timeout=120,
         )
-        r.raise_for_status()
-        text = r.json()['candidates'][0]['content']['parts'][0]['text']
-        # Strip markdown code fences Gemini sometimes wraps around JSON
-        text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text.strip())
-        data = json.loads(text)
-        summary = data.get('summary') or ''
-        detail  = data.get('detail') or ''
-        if isinstance(detail, str) and detail.strip().lower() in ('null', 'none'):
-            detail = ''
-        label = ' (+detail)' if detail else ''
-        print(f"  [gemini] summarised {url}{label}")
-        return summary, detail
-    except Exception as e:
-        print(f"  [gemini] failed for {url}: {type(e).__name__}: {e}")
-        return '', ''
+    except requests.RequestException as e:
+        raise RetryableGeminiError(f'{type(e).__name__}') from e
+
+    if r.status_code == 429:
+        global _gemini_blocked
+        _gemini_blocked = True
+        raise RetryableGeminiError('HTTP 429 (quota exhausted — stopping Gemini for this run)')
+    if r.status_code >= 500:
+        raise RetryableGeminiError(f'HTTP {r.status_code}')
+    if r.status_code >= 400:
+        # 400/403/404: video unavailable, private, age-restricted, bad URL, or a
+        # video longer than the 1M-token context (observed on 2-3h talks).
+        raise PermanentGeminiError(f'HTTP {r.status_code}')
+
+    payload   = r.json()
+    candidate = (payload.get('candidates') or [{}])[0]
+    text      = ''.join(p.get('text', '') for p in candidate.get('content', {}).get('parts', []))
+    ingested  = int((payload.get('usageMetadata') or {}).get('promptTokenCount') or 0)
+    if not text.strip():
+        raise RetryableGeminiError(f"empty reply (finish={candidate.get('finishReason')})")
+    if ingested < GEMINI_MIN_VIDEO_TOKENS:
+        # Gemini answered without ingesting the video — that is a guess, not a summary.
+        raise PermanentGeminiError(f'ungrounded reply ({ingested} tokens)')
+
+    summary, detail = parse_summary_payload(text)
+    if not summary:
+        raise RetryableGeminiError(f'unparseable JSON ({len(text)} chars)')
+    return summary, detail
+
+
+def gemini_summarise_video(url, title='', author=''):
+    """Summarise a YouTube video directly from its URL via Gemini.
+
+    Returns (summary, detail, permanent). `permanent` is True when Gemini says the
+    video is unavailable or answers without watching it — that item is retired
+    after one call instead of being retried for days. Any other failure is
+    transient: the item is left unserved and rescheduled (see _mark_pending).
+    """
+    if not GEMINI_API_KEY or not YOUTUBE_SUMMARISE:
+        return '', '', False
+    if not gemini_available():
+        # Quota already exhausted this run — don't make another call.
+        return '', '', False
+
+    delay = GEMINI_BACKOFF_SECONDS
+    for attempt in range(1, GEMINI_ATTEMPTS + 1):
+        try:
+            summary, detail = _gemini_request(url, title, author)
+        except PermanentGeminiError as e:
+            print(f"  [gemini] permanent failure for {url}: {e}")
+            return '', '', True
+        except RetryableGeminiError as e:
+            print(f"  [gemini] attempt {attempt}/{GEMINI_ATTEMPTS} failed for {url}: {e}")
+            if not gemini_available():
+                break   # quota exhausted — stop calling Gemini for the rest of the run
+            if attempt < GEMINI_ATTEMPTS and not _out_of_time():
+                time.sleep(delay)
+                delay *= 2
+            continue
+        except Exception as e:  # non-retryable: bad key, unexpected shape
+            print(f"  [gemini] failed for {url}: {type(e).__name__}: {e}")
+            return '', '', False
+        if summary:
+            label = ' (+detail)' if detail else ''
+            print(f"  [gemini] summarised {url}{label}")
+        return summary, detail, False
+    return '', '', False
+
+
+# ── Summary integrity ─────────────────────────────────────────────────────────
+
+_remaining_time_ms = None
+
+
+def set_time_source(fn):
+    """Handler injects Lambda's remaining-time probe. Tests run without one."""
+    global _remaining_time_ms
+    _remaining_time_ms = fn
+
+
+def _out_of_time():
+    """True when there is not enough Lambda time left to finish a video call."""
+    if _remaining_time_ms is None:
+        return False
+    try:
+        return _remaining_time_ms() < MIN_SECONDS_FOR_GEMINI * 1000
+    except Exception:
+        return False
+
+
+def _summary_missing(item):
+    return not (item.get('summary') or '').strip()
+
+
+def _needs_summary_work(item):
+    """Items this run may (re)summarise: never processed, or processed without a
+    summary. Legacy rows marked relevant with a blank summary are included so the
+    backlog heals instead of being curated blank."""
+    status = item.get('status') or ''
+    if status in ('', 'needs_summary'):
+        return True
+    return status == 'relevant' and _summary_missing(item)
+
+
+def _mark_pending(item, reason, permanent=False):
+    """Record a failed summarisation attempt and leave the item unserved, so it
+    is never published blank.
+
+    Retries are spaced out (SUMMARY_RETRY_DAYS) rather than repeated every run, so
+    a broken video costs a handful of calls over two weeks, not one a day. A
+    permanent failure — or the last allowed attempt — retires the item.
+    """
+    attempts = int(item.get('summary_attempts') or 0) + 1
+    if permanent or attempts >= SUMMARY_MAX_ATTEMPTS:
+        status, next_attempt = 'no_summary', ''
+    else:
+        days = SUMMARY_RETRY_DAYS[min(attempts - 1, len(SUMMARY_RETRY_DAYS) - 1)]
+        next_attempt = (datetime.now(timezone.utc) + timedelta(days=days)).date().isoformat()
+        status = 'needs_summary'
+
+    table.update_item(
+        Key={'url': item['url']},
+        UpdateExpression='SET #s = :s, summary_attempts = :a, next_summary_attempt = :n',
+        ExpressionAttributeNames={'#s': 'status'},
+        ExpressionAttributeValues={':s': status, ':a': attempts, ':n': next_attempt},
+    )
+    when = f', next {next_attempt}' if next_attempt else ', retired'
+    print(f"  [{status}:{attempts}/{SUMMARY_MAX_ATTEMPTS}] {item.get('author')}: "
+          f"{item.get('title')} ({reason}{when})")
+
+
+def _due(item, today):
+    """True when this item's next attempt date has arrived (missing = due)."""
+    nxt = (item.get('next_summary_attempt') or '').strip()
+    return not nxt or nxt <= today
+
+
+def select_batch(eligible, pool_size=None, today=None):
+    """New items first, then a bounded retry of items whose next attempt is due —
+    so a backlog drains without crowding out today's news and without re-calling
+    the same broken video every day."""
+    _pool  = DISCOVERY_POOL if pool_size is None else pool_size
+    _today = today or datetime.now(timezone.utc).date().isoformat()
+
+    work    = [i for i in eligible if _needs_summary_work(i)]
+    fresh   = [i for i in work if not i.get('summary_attempts')]
+    retries = [i for i in work if i.get('summary_attempts') and _due(i, _today)]
+    retries.sort(key=lambda x: x.get('published_date', ''), reverse=True)
+    return select_candidates(fresh, pool_size=_pool) + retries[:SUMMARY_RETRY_POOL]
+
+
+def publishable(articles):
+    """Hard publication gate: no summary, no article."""
+    return [a for a in articles if not _summary_missing(a)]
 
 
 def transform(items):
-    """Relevance-check and summarise unprocessed items. Updates DDB in place.
+    """Relevance-check and summarise items that still need a summary. Updates DDB in place.
 
     Blogs and YouTube transcripts share one path: their `content` text drives
-    the relevance check and the summary. A YouTube item with no transcript is the
-    one exception — Gemini summarises it straight from the video URL, and that
-    output doubles as both the relevance signal and the stored summary (no second
-    Claude call). If Gemini is unavailable the video is relevance-checked on its
-    title and served without a summary; the crawler keeps retrying its transcript.
+    the relevance check and the summary. A YouTube item with no transcript goes
+    to Gemini, which watches the video by URL and returns the summary (that
+    output doubles as the relevance signal — no second Claude call).
+
+    **Nothing is published without a summary.** An item that cannot be
+    summarised is left unserved with status `needs_summary` (retried on later
+    runs), and retired as `no_summary` after SUMMARY_MAX_ATTEMPTS.
     """
     for item in items:
-        if item.get('status'):
+        if not _needs_summary_work(item):
             continue
+        if _out_of_time():
+            print('  [digest] time budget exhausted — deferring remaining items')
+            break
 
         content       = item.get('content', '')
         ready_summary = None  # set when content IS already a summary (Gemini path)
         ready_detail  = None
+        permanent     = False
 
         if item.get('source') == 'youtube' and not content:
-            ready_summary, ready_detail = gemini_summarise_video(item['url'])
-            content = ready_summary  # use as the relevance signal
+            if not gemini_available():
+                # Quota is exhausted for this run; don't keep hammering it.
+                print('  [gemini] quota exhausted — deferring the rest of this batch')
+                break
+            ready_summary, ready_detail, permanent = gemini_summarise_video(
+                item['url'], item.get('title', ''), item.get('author', ''))
+            content = ready_summary or ''
+
+        if not (content or '').strip():
+            _mark_pending(item, 'no content to summarise', permanent=permanent)
+            continue
 
         score = score_relevance(item['title'], content)
         if score <= 1:
@@ -235,20 +472,25 @@ def transform(items):
             print(f"  [ignored:{score}]  {item['author']}: {item['title']}")
             continue
 
-        if item.get('source') == 'youtube' and content and ready_summary is None:
+        if item.get('source') == 'youtube' and ready_summary is None:
             ready_summary, ready_detail = make_youtube_summary(item['title'], item['author'], content)
 
         summary = ready_summary if ready_summary is not None else (
-            make_summary(item['title'], item['author'], content, word_count=item.get('word_count', 0)) if content else ''
+            make_summary(item['title'], item['author'], content, word_count=item.get('word_count', 0))
+            if content else ''
         )
         detail = ready_detail if ready_detail is not None else ''
+        if not (summary or '').strip():
+            _mark_pending(item, 'empty summary')
+            continue
+
         item['status']  = 'relevant'
         item['summary'] = summary
         item['detail']  = detail
         item['relevance_score'] = score
         table.update_item(
             Key={'url': item['url']},
-            UpdateExpression='SET #s = :s, summary = :m, detail = :d, relevance_score = :rs',
+            UpdateExpression='SET #s = :s, summary = :m, detail = :d, relevance_score = :rs REMOVE summary_attempts',
             ExpressionAttributeNames={'#s': 'status'},
             ExpressionAttributeValues={':s': 'relevant', ':m': summary, ':d': detail, ':rs': score},
         )
@@ -370,9 +612,9 @@ def build_html(articles, date_str, prev_date_str):
     <article id="{anchor_id}">
       <h2>
         <a href="{html_escape(a['url'], quote=True)}">{html_escape(a['title'])}</a>
-        <button type="button" class="share-btn" aria-label="Copy share link"
+        <button type="button" class="share-btn" aria-label="Share this article"
           data-id="{anchor_id}" data-page="{page_path}"
-          data-title="{html_escape(a['title'])}" data-summary="{share_text}">share</button>
+          data-title="{html_escape(a['title'])}" data-summary="{share_text}">{SHARE_ICON}</button>
       </h2>
       <p class="meta">{meta}</p>
       <p class="summary">{_md_to_html(a.get('summary', ''))}</p>{detail_html}
@@ -394,6 +636,8 @@ def build_html(articles, date_str, prev_date_str):
 # ── Handler ───────────────────────────────────────────────────────────────────
 
 def handler(event, context):
+    reset_run_state()
+    set_time_source(getattr(context, 'get_remaining_time_in_millis', None))
     today    = datetime.now(MELBOURNE)
     date_str = today.strftime('%Y-%m-%d')
 
@@ -410,15 +654,14 @@ def handler(event, context):
     eligible = [i for i in unserved if i.get('status') != 'ignored']
     print(f"[digest] {len(unserved)} unserved articles ({len(unserved) - len(eligible)} ignored, {len(eligible)} eligible)")
 
-    # Phase 1: DISCOVERY — AI-score new/unprocessed articles
-    unprocessed = [i for i in eligible if not i.get('status')]
-    discovery_batch = select_candidates(unprocessed)
+    # Phase 1: DISCOVERY — AI-score new items and retry anything still missing a summary
+    discovery_batch = select_batch(eligible)
     transform(discovery_batch)
 
     # Phase 2: EDITORIAL — curate from ALL relevant unserved (old + newly discovered)
     curation_pool = build_curation_pool(eligible)
     print(f"[digest] {len(curation_pool)} in curation pool → curating to {DIGEST_SIZE}")
-    articles = curate(curation_pool)
+    articles = publishable(curate(curation_pool))
     print(f"[digest] selected {len(articles)} articles")
     for a in articles:
         print(f"  {a['author']}: {a['title']}")

@@ -6,6 +6,7 @@ Run via:
 """
 import os
 import json
+from datetime import datetime, timezone, timedelta
 from unittest.mock import patch, MagicMock
 
 # Set env vars before importing the handler so module-level assignments don't KeyError
@@ -258,8 +259,14 @@ class TestGeminiSummariseVideo:
     def _json_resp(self, summary, detail=None):
         payload = json.dumps({'summary': summary, 'detail': detail})
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.raise_for_status.return_value = None
-        mock_resp.json.return_value = {'candidates': [{'content': {'parts': [{'text': payload}]}}]}
+        mock_resp.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': payload}]}, 'finishReason': 'STOP'}],
+            # A real reply reports the video tokens it ingested; without them the
+            # summary is treated as ungrounded.
+            'usageMetadata': {'promptTokenCount': 50000},
+        }
         return mock_resp
 
     def test_returns_summary_on_success(self):
@@ -268,7 +275,7 @@ class TestGeminiSummariseVideo:
              patch('handler.requests') as mock_requests, \
              patch('builtins.print'):
             mock_requests.post.return_value = self._json_resp('Great video.')
-            summary, detail = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
+            summary, detail, _ = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
         assert summary == 'Great video.'
         assert detail == ''
 
@@ -278,21 +285,25 @@ class TestGeminiSummariseVideo:
              patch('handler.requests') as mock_requests, \
              patch('builtins.print'):
             mock_requests.post.return_value = self._json_resp('Short summary.', 'Long detail paragraph one.\n\nParagraph two.')
-            summary, detail = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
+            summary, detail, _ = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
         assert summary == 'Short summary.'
         assert detail == 'Long detail paragraph one.\n\nParagraph two.'
 
     def test_strips_markdown_code_fence(self):
         payload = '```json\n{"summary": "Fenced.", "detail": null}\n```'
         mock_resp = MagicMock()
+        mock_resp.status_code = 200
         mock_resp.raise_for_status.return_value = None
-        mock_resp.json.return_value = {'candidates': [{'content': {'parts': [{'text': payload}]}}]}
+        mock_resp.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': payload}]}, 'finishReason': 'STOP'}],
+            'usageMetadata': {'promptTokenCount': 50000},
+        }
         with patch.object(_h, 'GEMINI_API_KEY', 'test-key'), \
              patch.object(_h, 'YOUTUBE_SUMMARISE', 'Summarise this.'), \
              patch('handler.requests') as mock_requests, \
              patch('builtins.print'):
             mock_requests.post.return_value = mock_resp
-            summary, detail = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
+            summary, detail, _ = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
         assert summary == 'Fenced.'
         assert detail == ''
 
@@ -312,20 +323,67 @@ class TestGeminiSummariseVideo:
     def test_returns_empty_when_no_api_key(self):
         with patch.object(_h, 'GEMINI_API_KEY', ''), \
              patch.object(_h, 'YOUTUBE_SUMMARISE', 'Summarise this.'):
-            summary, detail = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
+            summary, detail, _ = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
         assert summary == ''
         assert detail == ''
 
     def test_returns_empty_on_http_error(self):
         mock_resp = MagicMock()
+        mock_resp.status_code = 500
         mock_resp.raise_for_status.side_effect = Exception('HTTP 500')
         with patch.object(_h, 'GEMINI_API_KEY', 'test-key'), \
              patch.object(_h, 'YOUTUBE_SUMMARISE', 'Summarise this.'), \
-             patch('handler.requests') as mock_requests:
+             patch('handler.requests') as mock_requests, \
+             patch('handler.time.sleep'), \
+             patch('builtins.print'):
             mock_requests.post.return_value = mock_resp
-            summary, detail = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
+            summary, detail, _ = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
         assert summary == ''
         assert detail == ''
+
+    def test_bad_request_is_not_retried(self):
+        # 4xx other than 429 is a permanent problem (bad key, bad URL) — retrying
+        # only burns quota, so it fails fast.
+        mock_resp = MagicMock()
+        mock_resp.status_code = 400
+        mock_resp.raise_for_status.side_effect = Exception('HTTP 400')
+        with patch.object(_h, 'GEMINI_API_KEY', 'test-key'), \
+             patch.object(_h, 'YOUTUBE_SUMMARISE', 'Summarise this.'), \
+             patch('handler.requests') as mock_requests, \
+             patch('handler.time.sleep') as mock_sleep, \
+             patch('builtins.print'):
+            mock_requests.post.return_value = mock_resp
+            summary, detail, _ = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
+        assert summary == ''
+        assert mock_sleep.call_count == 0
+
+    def test_permanent_failure_is_reported(self):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 400
+        mock_resp.raise_for_status.side_effect = Exception('HTTP 400')
+        with patch.object(_h, 'GEMINI_API_KEY', 'test-key'), \
+             patch.object(_h, 'YOUTUBE_SUMMARISE', 'Summarise this.'), \
+             patch('handler.requests') as mock_requests, \
+             patch('builtins.print'):
+            mock_requests.post.return_value = mock_resp
+            result = _h.gemini_summarise_video('https://www.youtube.com/watch?v=abc123')
+        assert result == ('', '', True)
+
+    def test_429_blocks_the_rest_of_the_run(self):
+        # One quota error means every further call this run fails the same way.
+        with patch.object(_h, 'GEMINI_API_KEY', 'k'), \
+             patch.object(_h, 'YOUTUBE_SUMMARISE', 'Summarise.'), \
+             patch.object(_h, 'GEMINI_BACKOFF_SECONDS', 0), \
+             patch('handler.requests') as mock_requests, \
+             patch('handler.time.sleep'), \
+             patch('builtins.print'):
+            mock_requests.post.return_value = _gemini_http_error(429)
+            _h.gemini_summarise_video('https://youtu.be/x')
+            assert _h.gemini_available() is False
+            before = mock_requests.post.call_count
+            _h.gemini_summarise_video('https://youtu.be/y')
+            assert mock_requests.post.call_count == before  # no further calls
+        _h.reset_run_state()
 
 
 # ── TestRelevancePrompt ───────────────────────────────────────────────────────
@@ -491,3 +549,333 @@ class TestIgnoredArticlesExcluded:
         filtered = [i for i in combined if i.get('status') != 'ignored']
         result = select_candidates(filtered, pool_size=20, max_per_author=2)
         assert len(result) == 4  # 2 Alice + 2 Bob
+
+
+# ── TestParseSummaryPayload ──────────────────────────────────────────────────
+
+class TestParseSummaryPayload:
+    """The shared {summary, detail} payload is parsed tolerantly.
+
+    Production showed two shapes that used to throw the whole summary away:
+    JSON wrapped in ``` fences, and JSON truncated mid-`detail` because the reply
+    hit the output budget.
+    """
+
+    def test_plain_json(self):
+        summary, detail = _h.parse_summary_payload('{"summary": "Core idea.", "detail": null}')
+        assert summary == 'Core idea.'
+        assert detail == ''
+
+    def test_code_fenced_json(self):
+        summary, detail = _h.parse_summary_payload('```json\n{"summary": "Fenced.", "detail": "Body."}\n```')
+        assert summary == 'Fenced.'
+        assert detail == 'Body.'
+
+    def test_truncated_json_salvages_summary(self):
+        # Regression: Gemini hit maxOutputTokens mid-detail; the JSON is invalid
+        # but the summary field (which comes first) is complete and usable.
+        text = '{"summary": "Jev is a semi-deterministic AI primitive for classification.", "detail": "Long prose that never'
+        summary, detail = _h.parse_summary_payload(text)
+        assert summary == 'Jev is a semi-deterministic AI primitive for classification.'
+        assert detail == ''
+
+    def test_truncated_json_salvages_escaped_quotes(self):
+        text = '{"summary": "He said \\"ship it\\" twice.", "detail": "cut'
+        summary, _ = _h.parse_summary_payload(text)
+        assert summary == 'He said "ship it" twice.'
+
+    def test_garbage_returns_empty(self):
+        assert _h.parse_summary_payload('I cannot access this video.') == ('', '')
+
+    def test_empty_returns_empty(self):
+        assert _h.parse_summary_payload('') == ('', '')
+
+    def test_null_sentinel_detail_becomes_empty(self):
+        summary, detail = _h.parse_summary_payload('{"summary": "S.", "detail": "None"}')
+        assert summary == 'S.'
+        assert detail == ''
+
+
+# ── TestGeminiRetry ──────────────────────────────────────────────────────────
+
+def _gemini_ok(summary='Summary.', detail=None, tokens=50000):
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = {
+        'candidates': [{'content': {'parts': [{'text': json.dumps({'summary': summary, 'detail': detail})}]},
+                        'finishReason': 'STOP'}],
+        'usageMetadata': {'promptTokenCount': tokens},
+    }
+    return resp
+
+
+def _gemini_http_error(status):
+    resp = MagicMock()
+    resp.status_code = status
+    resp.raise_for_status.side_effect = Exception(f'HTTP {status}')
+    return resp
+
+
+class TestGeminiRetry:
+    """Transient Gemini failures are retried; an ungrounded reply is discarded."""
+
+    def _call(self, responses):
+        _h.reset_run_state()
+        with patch.object(_h, 'GEMINI_API_KEY', 'k'), \
+             patch.object(_h, 'YOUTUBE_SUMMARISE', 'Title: {title}\nAuthor: {author}\n\n{text}'), \
+             patch.object(_h, 'GEMINI_BACKOFF_SECONDS', 0), \
+             patch('handler.requests') as mock_requests, \
+             patch('handler.time.sleep') as mock_sleep, \
+             patch('builtins.print'):
+            mock_requests.post.side_effect = responses
+            result = _h.gemini_summarise_video('https://youtu.be/x', 'Title', 'Author')
+        return result, mock_requests, mock_sleep
+
+    def test_429_is_not_retried_in_run_and_blocks_the_run(self):
+        # Retrying into an exhausted quota is exactly the "smashing" to avoid:
+        # one 429 stops Gemini work for the rest of the run.
+        result, mock_requests, mock_sleep = self._call([_gemini_http_error(429), _gemini_ok('Recovered.')])
+        assert result == ('', '', False)
+        assert mock_requests.post.call_count == 1
+        assert mock_sleep.call_count == 0
+
+    def test_retries_after_server_error_then_succeeds(self):
+        result, mock_requests, mock_sleep = self._call([_gemini_http_error(503), _gemini_ok('Recovered.')])
+        assert result[0] == 'Recovered.'
+        assert mock_requests.post.call_count == 2
+        assert mock_sleep.call_count == 1
+
+    def test_retries_after_truncated_json(self):
+        truncated = MagicMock()
+        truncated.status_code = 200
+        truncated.raise_for_status.return_value = None
+        truncated.json.return_value = {
+            'candidates': [{'content': {'parts': [{'text': 'not json at all'}]}, 'finishReason': 'STOP'}],
+            'usageMetadata': {'promptTokenCount': 40000},
+        }
+        result, mock_requests, _ = self._call([truncated, _gemini_ok('Second try.')])
+        assert result[0] == 'Second try.'
+        assert mock_requests.post.call_count == 2
+
+    def test_gives_up_after_all_attempts(self):
+        result, mock_requests, _ = self._call([_gemini_http_error(503)] * _h.GEMINI_ATTEMPTS)
+        assert result[:2] == ('', '')
+        assert result[2] is False
+        assert mock_requests.post.call_count == _h.GEMINI_ATTEMPTS
+
+    def test_does_not_retry_ungrounded_reply(self):
+        # Gemini answered from the prompt alone (no video tokens) — a guess, not a
+        # summary. Retrying it would just burn quota.
+        result, mock_requests, _ = self._call([_gemini_ok('Plausible nonsense.', tokens=120)])
+        assert result == ('', '', True)
+        assert mock_requests.post.call_count == 1
+
+    def test_sends_title_and_author_to_gemini(self):
+        _, mock_requests, _ = self._call([_gemini_ok()])
+        body = mock_requests.post.call_args[1]['json']
+        prompt = body['contents'][0]['parts'][1]['text']
+        assert 'Title: Title' in prompt
+        assert 'Author: Author' in prompt
+
+    def test_requests_json_output_mode(self):
+        _, mock_requests, _ = self._call([_gemini_ok()])
+        cfg = mock_requests.post.call_args[1]['json']['generationConfig']
+        assert cfg['responseMimeType'] == 'application/json'
+        assert cfg['maxOutputTokens'] >= 4096
+
+
+# ── TestSummaryIntegrity ─────────────────────────────────────────────────────
+
+def _yt(status='', attempts=None, content='', summary=''):
+    item = {
+        'url': 'https://www.youtube.com/watch?v=abc',
+        'author': 'Nate B Jones',
+        'title': 'A video',
+        'source': 'youtube',
+        'video_id': 'abc',
+        'content': content,
+        'summary': summary,
+        'served_date': '',
+        'published_date': '2026-11-29T00:00:00Z',
+    }
+    if status:
+        item['status'] = status
+    if attempts is not None:
+        item['summary_attempts'] = attempts
+    return item
+
+
+class TestSummaryIntegrity:
+    """Nothing is published without a summary; failures are retried, not served."""
+
+    def setUp(self):
+        _h._remaining_time_ms = None
+
+    def _run(self, item, gemini=('', '', False), score=4):
+        _h.reset_run_state()
+        with patch.object(_h, 'table') as mock_table, \
+             patch.object(_h, 'gemini_summarise_video', return_value=gemini) as mock_gemini, \
+             patch.object(_h, 'score_relevance', return_value=score), \
+             patch.object(_h, 'make_summary', return_value='Blog summary.'), \
+             patch.object(_h, 'make_youtube_summary', return_value=('Transcript summary.', '')), \
+             patch('builtins.print'):
+            _h.transform([item])
+        return mock_table, mock_gemini
+
+    def _update_kwargs(self, mock_table):
+        return mock_table.update_item.call_args[1]
+
+    def test_failed_youtube_summary_is_not_marked_relevant(self):
+        mock_table, _ = self._run(_yt(), gemini=('', '', False))
+        kwargs = self._update_kwargs(mock_table)
+        assert kwargs['ExpressionAttributeValues'][':s'] == 'needs_summary'
+        assert kwargs['ExpressionAttributeValues'][':a'] == 1
+        assert 'summary = ' not in kwargs['UpdateExpression']
+
+    def test_failed_item_is_never_served(self):
+        mock_table, _ = self._run(_yt())
+        assert 'served_date' not in self._update_kwargs(mock_table)['UpdateExpression']
+
+    def test_attempts_increment_from_previous_count(self):
+        mock_table, _ = self._run(_yt(status='needs_summary', attempts=2))
+        assert self._update_kwargs(mock_table)['ExpressionAttributeValues'][':a'] == 3
+
+    def test_retires_after_max_attempts(self):
+        mock_table, _ = self._run(_yt(status='needs_summary', attempts=_h.SUMMARY_MAX_ATTEMPTS - 1))
+        assert self._update_kwargs(mock_table)['ExpressionAttributeValues'][':s'] == 'no_summary'
+
+    def test_retry_that_succeeds_marks_relevant_and_clears_attempts(self):
+        mock_table, _ = self._run(_yt(status='needs_summary', attempts=1), gemini=('Recovered summary.', '', False))
+        kwargs = self._update_kwargs(mock_table)
+        assert kwargs['ExpressionAttributeValues'][':s'] == 'relevant'
+        assert kwargs['ExpressionAttributeValues'][':m'] == 'Recovered summary.'
+        assert 'REMOVE summary_attempts' in kwargs['UpdateExpression']
+
+    def test_already_summarised_item_is_skipped(self):
+        mock_table, mock_gemini = self._run(_yt(status='relevant', summary='Already done.'))
+        mock_table.update_item.assert_not_called()
+        mock_gemini.assert_not_called()
+
+    def test_legacy_relevant_blank_item_is_reprocessed(self):
+        _, mock_gemini = self._run(_yt(status='relevant', summary=''), gemini=('Healed.', '', False))
+        mock_gemini.assert_called_once()
+
+    def test_blog_without_content_stays_pending(self):
+        item = {'url': 'https://x/1', 'author': 'A', 'title': 'T', 'source': 'blog',
+                'content': '', 'served_date': '', 'published_date': '2026-11-29T00:00:00Z'}
+        mock_table, _ = self._run(item)
+        assert self._update_kwargs(mock_table)['ExpressionAttributeValues'][':s'] == 'needs_summary'
+
+    def test_ignored_item_is_marked_ignored_not_pending(self):
+        mock_table, _ = self._run(_yt(), gemini=('A summary.', '', False), score=1)
+        assert self._update_kwargs(mock_table)['ExpressionAttributeValues'][':s'] == 'ignored'
+
+    def test_time_budget_stops_before_making_a_call(self):
+        _h._remaining_time_ms = lambda: 30_000  # 30s left, below the 120s floor
+        try:
+            mock_table, mock_gemini = self._run(_yt())
+            mock_gemini.assert_not_called()
+            mock_table.update_item.assert_not_called()
+        finally:
+            _h._remaining_time_ms = None
+
+
+class TestPublishGate:
+    """No summary, no article — enforced at the pool, the curator and the page."""
+
+    def test_publishable_drops_blank_summaries(self):
+        arts = [
+            {**_art('Alice', 0), 'summary': 'Real.'},
+            {**_art('Bob', 1), 'summary': '   '},
+            {**_art('Carol', 2)},
+        ]
+        arts[2].pop('summary')
+        assert [a['author'] for a in _h.publishable(arts)] == ['Alice']
+
+    def test_curation_pool_excludes_relevant_items_without_summary(self):
+        arts = [
+            {**_art('Alice', 0), 'status': 'relevant', 'relevance_score': 5, 'summary': ''},
+            {**_art('Bob', 1), 'status': 'relevant', 'relevance_score': 4, 'summary': 'Good.'},
+        ]
+        pool = build_curation_pool(arts, pool_size=10, max_per_author=0)
+        assert [a['author'] for a in pool] == ['Bob']
+
+
+class TestSelectBatch:
+    """New items are processed first; the pending backlog retries in bounded batches."""
+
+    def test_new_items_come_before_retries(self):
+        new = [{**_art('New', i), 'served_date': ''} for i in range(2)]
+        retries = [{**_art('Old', i), 'served_date': '', 'status': 'needs_summary',
+                    'summary_attempts': 1} for i in range(2)]
+        batch = _h.select_batch(retries + new)
+        assert [i['author'] for i in batch[:2]] == ['New', 'New']
+
+    def test_retries_are_capped(self):
+        retries = [{**_art(f'Old{i}', 0), 'served_date': '', 'status': 'needs_summary',
+                    'summary_attempts': 1} for i in range(25)]
+        batch = _h.select_batch(retries)
+        assert len(batch) == _h.SUMMARY_RETRY_POOL
+
+    def test_ignored_and_done_items_are_not_selected(self):
+        items = [
+            {**_art('Done', 0), 'served_date': '', 'status': 'relevant', 'summary': 'Done.'},
+            {**_art('Dead', 1), 'served_date': '', 'status': 'no_summary', 'summary_attempts': 5},
+        ]
+        assert _h.select_batch(items) == []
+
+
+# ── TestRetrySchedule ────────────────────────────────────────────────────────
+
+class TestRetrySchedule:
+    """A failing item costs a handful of calls over two weeks — never one a day forever."""
+
+    def setUp(self):
+        _h.reset_run_state()
+        _h._remaining_time_ms = None
+
+    def _mark(self, item, permanent=False):
+        with patch.object(_h, 'table') as mock_table, patch('builtins.print'):
+            _h._mark_pending(item, 'test', permanent=permanent)
+        return mock_table.update_item.call_args[1]
+
+    def test_first_failure_is_rescheduled_one_day_out(self):
+        kw = self._mark(_yt())
+        v = kw['ExpressionAttributeValues']
+        assert v[':s'] == 'needs_summary'
+        assert v[':a'] == 1
+        assert v[':n'] == (datetime.now(timezone.utc) + timedelta(days=1)).date().isoformat()
+
+    def test_second_failure_waits_three_days(self):
+        v = self._mark(_yt(status='needs_summary', attempts=1))['ExpressionAttributeValues']
+        assert v[':n'] == (datetime.now(timezone.utc) + timedelta(days=3)).date().isoformat()
+
+    def test_permanent_failure_retires_immediately(self):
+        v = self._mark(_yt(), permanent=True)['ExpressionAttributeValues']
+        assert v[':s'] == 'no_summary'
+        assert v[':n'] == ''
+
+    def test_last_allowed_attempt_retires(self):
+        v = self._mark(_yt(status='needs_summary', attempts=_h.SUMMARY_MAX_ATTEMPTS - 1))['ExpressionAttributeValues']
+        assert v[':s'] == 'no_summary'
+
+    def test_item_not_due_is_not_retried(self):
+        item = {**_art('Old', 0), 'status': 'needs_summary', 'summary_attempts': 1,
+                'next_summary_attempt': '2099-01-01'}
+        assert _h.select_batch([item], today='2026-11-30') == []
+
+    def test_item_due_is_retried(self):
+        item = {**_art('Old', 0), 'status': 'needs_summary', 'summary_attempts': 1,
+                'next_summary_attempt': '2026-11-30'}
+        assert len(_h.select_batch([item], today='2026-11-30')) == 1
+
+    def test_permanent_failure_marks_no_summary_and_never_serves(self):
+        item = _yt()
+        with patch.object(_h, 'table') as mock_table, \
+             patch.object(_h, 'gemini_summarise_video', return_value=('', '', True)), \
+             patch('builtins.print'):
+            _h.transform([item])
+        kw = mock_table.update_item.call_args[1]
+        assert kw['ExpressionAttributeValues'][':s'] == 'no_summary'
+        assert 'served_date' not in kw['UpdateExpression']

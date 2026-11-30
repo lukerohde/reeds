@@ -160,6 +160,7 @@ crawler = aws.lambda_.Function(
     role=lambda_role.arn,
     code=crawler_zip,
     timeout=300,
+    memory_size=256,   # observed 115/128 MB — leaves no headroom for a big feed
     environment=aws.lambda_.FunctionEnvironmentArgs(variables={
         "DYNAMODB_TABLE":  table.name,
         "YOUTUBE_API_KEY": os.environ.get("YOUTUBE_API_KEY", ""),
@@ -176,6 +177,7 @@ digest = aws.lambda_.Function(
     role=lambda_role.arn,
     code=digest_zip,
     timeout=900,
+    memory_size=512,   # observed 117/128 MB — an OOM here would kill the whole digest
     environment=aws.lambda_.FunctionEnvironmentArgs(variables={
         "DYNAMODB_TABLE":      table.name,
         "BUCKET_NAME":         site.bucket_name,
